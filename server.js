@@ -1,3 +1,4 @@
+
 const express = require('express');
 const http = require('http');
 const socketIo = require('socket.io');
@@ -8,6 +9,8 @@ const fsp = require('fs').promises;
 const axios = require('axios');
 const { rimraf } = require('rimraf');
 const AdmZip = require('adm-zip');
+const https = require('https');
+const url = require('url');
 
 const app = express();
 const server = http.createServer(app);
@@ -22,6 +25,7 @@ const playitExecutableName = 'playit-linux-amd64';
 const CURSEFORGE_API_KEY = '$2a$10$Q0KBYm2bm71Ongff1foKF.PooI.PZU7n2l7CU48b5iLuBZTgvr0ka';
 const CURSEFORGE_API_URL = 'https://api.curseforge.com';
 const MODRINTH_API_URL = 'https://api.modrinth.com/v2';
+const HANGAR_API_URL = 'https://hangar.papermc.io/api/v1';
 const MOJANG_VERSIONS_URL = 'https://launchermeta.mojang.com/mc/game/version_manifest.json';
 const PAPER_API_URL = 'https://api.papermc.io/v2/projects/paper';
 const PURPUR_API_URL = 'https://api.purpurmc.org/v2/purpur';
@@ -30,6 +34,7 @@ const FORGE_MAVEN_URL = 'https://maven.minecraftforge.net/net/minecraftforge/for
 const FORGE_PROMOTIONS_URL = 'https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json';
 const NEOFORGE_API_URL = 'https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge';
 const SPIGOT_BUILDTOOLS_URL = 'https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar';
+const SPIGET_API_URL = 'https://api.spiget.org/v2';
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json());
@@ -45,11 +50,11 @@ const runCommand = (socket, command, args, cwd, eventName = 'creation-status') =
     });
 };
 
-async function downloadFile(url, destPath, socket, eventName = 'creation-status') {
+async function downloadFile(url, destPath, socket, eventName = 'creation-status', headers = {}) {
     const fileName = path.basename(destPath);
     socket.emit(eventName, `Downloading ${fileName}...\n`);
     try {
-        const response = await axios({ method: 'GET', url, responseType: 'stream' });
+        const response = await axios({ method: 'GET', url, responseType: 'stream', headers });
         const writer = fs.createWriteStream(destPath);
         response.data.pipe(writer);
         return new Promise((resolve, reject) => {
@@ -156,19 +161,15 @@ async function installForge(serverDir, versionName, ram, socket) {
     const command = `nix-shell -p ${getJdkPackage(mcVersion)} --run "java -jar ${installerJar} --installServer"`;
     await runCommand(socket, command, [], serverDir);
     
-    // Modern Forge versions use a script to run
     const runScript = fs.readdirSync(serverDir).find(f => f.toLowerCase() === 'run.sh');
     if (runScript) {
-        // Make it executable
-        fs.chmodSync(path.join(serverDir, runScript), 0o755)
-        // Modify the script to add RAM settings
+        fs.chmodSync(path.join(serverDir, runScript), 0o755);
         const scriptContent = await fsp.readFile(path.join(serverDir, runScript), 'utf-8');
         const modifiedContent = scriptContent.replace('java', `java -Xms${ram}G -Xmx${ram}G`);
         await fsp.writeFile(path.join(serverDir, runScript), modifiedContent);
         return `./${runScript}`;
     }
 
-    // Older Forge versions
     const userJvmArgsPath = path.join(serverDir, 'user_jvm_args.txt');
     const unixArgsPath = path.join(serverDir, `libraries/net/minecraftforge/forge/${mcVersion}-${forgeVersion}/unix_args.txt`);
 
@@ -212,7 +213,6 @@ async function installNeoForge(serverDir, versionName, ram, socket) {
 
 io.on('connection', (socket) => {
 
-    // --- Server List & Management ---
     socket.on('get-existing-servers', async () => socket.emit('existing-servers', { servers: await getExistingServers(), activeServer: activeServerDir }));
     
     socket.on('start-script', ({ serverDir }) => {
@@ -252,7 +252,6 @@ io.on('connection', (socket) => {
         }
     });
 
-    // --- Version Fetching for UI ---
     socket.on('get-versions-for-type', async (serverType) => {
         try {
             const fetchers = {
@@ -275,11 +274,10 @@ io.on('connection', (socket) => {
             socket.emit('version-list', { type: serverType, versions });
         } catch (error) {
              socket.emit('terminal-output', `\n--- ERROR fetching versions for ${serverType}: ${error.message} ---\n`);
-             socket.emit('version-list', { type: serverType, versions: [] }); // Send empty list on error
+             socket.emit('version-list', { type: serverType, versions: [] });
         }
     });
 
-    // --- Modpack Search ---
     socket.on('search-modpacks', async ({ source, query }) => {
         try {
             let results = [];
@@ -317,6 +315,262 @@ io.on('connection', (socket) => {
             socket.emit('modpack-search-results', { error: `Failed to fetch modpacks from ${source}. See console for details.` });
         }
     });
+    
+// --- Plugin Search (Hybrid: Hangar, Modrinth, Spiget) ---
+socket.on('search-plugins', async ({ query, serverName }) => {
+    if (!serverName) {
+        return socket.emit('plugin-search-results', { error: 'Please select a server to install plugins to.' });
+    }
+    
+    const errors = [];
+
+    const searchHangar = async (q) => {
+        try {
+            const res = await axios.get(`${HANGAR_API_URL}/projects`, { params: { q, limit: 15, category: 'plugin' }, headers: { 'User-Agent': 'MC-Panel/1.0' } });
+            return res.data.result.map(p => ({ id: `${p.namespace.owner}/${p.slug}`, name: p.name, author: p.namespace.owner, downloads: p.stats.downloads, source: 'Hangar', icon_url: p.avatar_url }));
+        } catch (e) { console.error("Hangar search failed:", e.message); errors.push('Hangar'); return []; }
+    };
+
+    const searchModrinth = async (q) => {
+        try {
+            const res = await axios.get(`${MODRINTH_API_URL}/search`, { params: { query: q, facets: '[["project_type:plugin"]]', limit: 15 } });
+            return res.data.hits.map(p => ({ id: p.project_id, name: p.title, author: p.author, downloads: p.downloads, source: 'Modrinth', icon_url: p.icon_url }));
+        } catch (e) { console.error("Modrinth plugin search failed:", e.message); errors.push('Modrinth'); return []; }
+    };
+
+    const searchSpiget = async (q) => {
+        try {
+            const res = await axios.get(`${SPIGET_API_URL}/search/resources/${encodeURIComponent(q)}`, { params: { field: 'name', size: 15 }, headers: { 'User-Agent': 'MC-Panel/1.0' } });
+            const resources = res.data || [];
+            if (resources.length === 0) return [];
+
+            const authorIds = [...new Set(resources.map(p => p.author.id).filter(id => id))].join(',');
+            const authorMap = new Map();
+            if (authorIds) {
+                try {
+                    const authorRes = await axios.get(`${SPIGET_API_URL}/authors/${authorIds}`, { headers: { 'User-Agent': 'MC-Panel/1.0' } });
+                    if (authorRes.data) authorRes.data.forEach(a => authorMap.set(a.id, a.name));
+                } catch { /* Ignore author fetch errors */ }
+            }
+
+            return resources.map(p => ({ id: p.id, name: p.name, author: authorMap.get(p.author.id) || 'Unknown', downloads: p.downloads, source: 'Spiget', icon_url: p.icon.url ? `https://www.spigotmc.org/${p.icon.url}` : null }));
+        } catch (e) { console.error("Spiget search failed:", e.message); errors.push('Spiget'); return []; }
+    };
+
+    try {
+        const [hangarResults, modrinthResults, spigetResults] = await Promise.all([searchHangar(query), searchModrinth(query), searchSpiget(query)]);
+        const merged = new Map();
+        // Add in order of preference (last one wins)
+        modrinthResults.forEach(p => merged.set(p.name.toLowerCase(), p));
+        hangarResults.forEach(p => merged.set(p.name.toLowerCase(), p));
+        spigetResults.forEach(p => merged.set(p.name.toLowerCase(), p));
+        
+        const results = Array.from(merged.values()).sort((a, b) => b.downloads - a.downloads);
+        socket.emit('plugin-search-results', { results, errors });
+    } catch (error) {
+        console.error('[Plugin Search Error]', error.message);
+        socket.emit('plugin-search-results', { error: 'Failed to fetch plugins. See server console for details.', errors });
+    }
+});
+
+// --- Spiget Browsing ---
+socket.on('get-spigot-categories', async () => {
+    try {
+        const res = await axios.get(`${SPIGET_API_URL}/categories`, { params: { sort: '-resources' }, headers: { 'User-Agent': 'MC-Panel/1.0' } });
+        socket.emit('spigot-categories', { categories: res.data });
+    } catch (e) {
+        console.error('Failed to fetch Spigot categories:', e.message);
+        socket.emit('spigot-categories', { error: 'Failed to fetch Spigot categories.' });
+    }
+});
+
+socket.on('get-spigot-resources', async ({ sort }) => {
+    try {
+        const res = await axios.get(`${SPIGET_API_URL}/resources`, { 
+            params: { size: 30, sort }, 
+            headers: { 'User-Agent': 'MC-Panel/1.0' } 
+        });
+        const resources = res.data || [];
+        if (resources.length === 0) return socket.emit('plugin-search-results', { results: [] });
+
+        const authorIds = [...new Set(resources.map(p => p.author.id).filter(id => id))].join(',');
+        const authorMap = new Map();
+        if (authorIds) {
+            try {
+                const authorRes = await axios.get(`${SPIGET_API_URL}/authors/${authorIds}`, { headers: { 'User-Agent': 'MC-Panel/1.0' } });
+                if (authorRes.data) authorRes.data.forEach(a => authorMap.set(a.id, a.name));
+            } catch (authError) { console.error("Spiget author fetch failed, continuing without them.") }
+        }
+
+        const results = resources.map(p => ({ 
+            id: p.id, name: p.name, author: authorMap.get(p.author.id) || 'Unknown', downloads: p.downloads, source: 'Spiget', icon_url: p.icon.url ? `https://www.spigotmc.org/${p.icon.url}` : null 
+        }));
+        socket.emit('plugin-search-results', { results });
+    } catch (e) {
+        console.error(`Spiget resource fetch failed for sort ${sort}:`, e.message);
+        socket.emit('plugin-search-results', { error: 'Failed to fetch plugins from Spiget.' });
+    }
+});
+
+socket.on('get-spigot-plugins-by-category', async ({ categoryId }) => {
+    try {
+        const res = await axios.get(`${SPIGET_API_URL}/categories/${categoryId}/resources`, { params: { size: 30, sort: '-downloads' }, headers: { 'User-Agent': 'MC-Panel/1.0' } });
+        const resources = res.data || [];
+        if (resources.length === 0) return socket.emit('plugin-search-results', { results: [] });
+
+        const authorIds = [...new Set(resources.map(p => p.author.id).filter(id => id))].join(',');
+        const authorMap = new Map();
+        if (authorIds) {
+             try {
+                const authorRes = await axios.get(`${SPIGET_API_URL}/authors/${authorIds}`, { headers: { 'User-Agent': 'MC-Panel/1.0' } });
+                if (authorRes.data) authorRes.data.forEach(a => authorMap.set(a.id, a.name));
+            } catch (authError) { console.error("Spiget author fetch failed, continuing without them.") }
+        }
+
+        const results = resources.map(p => ({ 
+            id: p.id, name: p.name, author: authorMap.get(p.author.id) || 'Unknown', downloads: p.downloads, source: 'Spiget', icon_url: p.icon.url ? `https://www.spigotmc.org/${p.icon.url}` : null 
+        }));
+        socket.emit('plugin-search-results', { results });
+    } catch (e) {
+        console.error(`Spiget category search failed for ${categoryId}:`, e.message);
+        socket.emit('plugin-search-results', { error: 'Failed to fetch plugins from Spiget category.' });
+    }
+});
+
+// --- Plugin Downloader ---
+socket.on('download-plugin', async ({ pluginId, serverName, source }) => {
+    const sendStatus = (msg) => socket.emit('creation-status', msg);
+    try {
+        if (!pluginId || !serverName || !source) throw new Error("Plugin ID, Server Name, and Source are required.");
+
+        const pluginsDir = path.join(__dirname, serverName, 'plugins');
+        await fsp.mkdir(pluginsDir, { recursive: true });
+
+        if (source === 'Hangar') {
+            const [author, slug] = pluginId.split('/');
+            const versionsRes = await axios.get(`${HANGAR_API_URL}/projects/${author}/${slug}/versions`, { headers: { 'User-Agent': 'MC-Panel/1.0' } });
+            const latestVersion = versionsRes.data.result.find(v => v.platformDependencies.PAPER);
+            if (!latestVersion) throw new Error(`No Paper-compatible version found for ${pluginId}`);
+            
+            const downloadUrl = `${HANGAR_API_URL}/projects/${author}/${slug}/versions/${latestVersion.name}/PAPER/download`;
+            const fileName = `${slug}.jar`;
+            const destPath = path.join(pluginsDir, fileName);
+
+            sendStatus(`\nDownloading ${fileName} from Hangar...\n`);
+            await downloadFile(downloadUrl, destPath, socket, 'creation-status', { 'User-Agent': 'MC-Panel/1.0' });
+            sendStatus(`SUCCESS: Plugin '${fileName}' downloaded to '${serverName}/plugins'.\n`);
+
+        } else if (source === 'Modrinth') {
+            const versionsRes = await axios.get(`${MODRINTH_API_URL}/project/${pluginId}/version`);
+            const compatibleVersion = versionsRes.data.find(v => 
+                (v.loaders.includes('paper') || v.loaders.includes('spigot') || v.loaders.includes('purpur')) && v.version_type === 'release'
+            );
+            if (!compatibleVersion) throw new Error(`No compatible Paper/Spigot/Purpur release version found for this plugin on Modrinth.`);
+
+            const primaryFile = compatibleVersion.files.find(f => f.primary);
+            if (!primaryFile) throw new Error(`Could not find a primary file for the plugin version.`);
+
+            const downloadUrl = primaryFile.url;
+            const fileName = primaryFile.filename;
+            const destPath = path.join(pluginsDir, fileName);
+
+            sendStatus(`\nDownloading ${fileName} from Modrinth...\n`);
+            await downloadFile(downloadUrl, destPath, socket, 'creation-status');
+            sendStatus(`SUCCESS: Plugin '${fileName}' downloaded to '${serverName}/plugins'.\n`);
+        
+        } else if (source === 'Spiget') {
+            const spigetHeaders = { 'User-Agent': 'MC-Panel/1.0' };
+            const detailsRes = await axios.get(`${SPIGET_API_URL}/resources/${pluginId}`, { headers: spigetHeaders });
+            const fileName = (detailsRes.data.name.replace(/[^a-zA-Z0-9_\-\.]/g, '-') || pluginId) + '.jar';
+            const destPath = path.join(pluginsDir, fileName);
+            
+            sendStatus(`\nDownloading ${fileName} from Spiget...\n`);
+            
+            await new Promise((resolve, reject) => {
+                https.get(`${SPIGET_API_URL}/resources/${pluginId}/download`, { headers: spigetHeaders }, (res) => {
+                    if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+                        const finalUrl = new URL(res.headers.location, SPIGET_API_URL).href;
+                        https.get(finalUrl, { headers: spigetHeaders }, (redirectRes) => {
+                             const writer = fs.createWriteStream(destPath);
+                             redirectRes.pipe(writer);
+                             writer.on('finish', resolve).on('error', reject);
+                        }).on('error', reject);
+                    } else if (res.statusCode === 200) {
+                         const writer = fs.createWriteStream(destPath);
+                         res.pipe(writer);
+                         writer.on('finish', resolve).on('error', reject);
+                    } else {
+                         reject(new Error(`Spiget download failed with status ${res.statusCode}`));
+                    }
+                }).on('error', reject);
+            });
+            sendStatus(`SUCCESS: Plugin '${fileName}' downloaded to '${serverName}/plugins'.\n`);
+        } else {
+             throw new Error(`Unsupported plugin source: ${source}`);
+        }
+    } catch (error) {
+         console.error('[DOWNLOAD-PLUGIN] FATAL ERROR:', error.stack || error.message);
+         sendStatus(`\n--- PLUGIN DOWNLOAD FAILED ---\n${error.message}\n`);
+    }
+});
+
+
+    // --- File Manager ---
+    socket.on('list-files', async ({ serverName, subPath }) => {
+        try {
+            const serverDir = path.join(__dirname, serverName);
+            const requestedPath = path.join(serverDir, subPath || '');
+            
+            if (!requestedPath.startsWith(serverDir)) { // Prevent directory traversal
+                throw new Error('Access denied.');
+            }
+
+            const entries = await fsp.readdir(requestedPath, { withFileTypes: true });
+            const files = entries.map(e => ({ name: e.name, isDirectory: e.isDirectory() }));
+            socket.emit('file-list', { files, path: subPath || '' });
+        } catch (error) {
+            socket.emit('file-manager-error', { error: error.message });
+        }
+    });
+
+    socket.on('read-file', async ({ serverName, filePath }) => {
+        try {
+            const serverDir = path.join(__dirname, serverName);
+            const requestedPath = path.join(serverDir, filePath);
+            if (!requestedPath.startsWith(serverDir)) throw new Error('Access denied.');
+            
+            const content = await fsp.readFile(requestedPath, 'utf-8');
+            socket.emit('file-content', { content, path: filePath });
+        } catch (error) {
+            socket.emit('file-manager-error', { error: `Could not read file: ${error.message}` });
+        }
+    });
+
+    socket.on('write-file', async ({ serverName, filePath, content }) => {
+        try {
+            const serverDir = path.join(__dirname, serverName);
+            const requestedPath = path.join(serverDir, filePath);
+            if (!requestedPath.startsWith(serverDir)) throw new Error('Access denied.');
+
+            await fsp.writeFile(requestedPath, content, 'utf-8');
+            socket.emit('file-manager-success', { message: `File '${filePath}' saved successfully.` });
+        } catch (error) {
+            socket.emit('file-manager-error', { error: `Could not save file: ${error.message}` });
+        }
+    });
+
+    socket.on('delete-file', async ({ serverName, filePath }) => {
+        try {
+            const serverDir = path.join(__dirname, serverName);
+            const requestedPath = path.join(serverDir, filePath);
+            if (!requestedPath.startsWith(serverDir)) throw new Error('Access denied.');
+
+            await rimraf(requestedPath);
+            socket.emit('file-manager-success', { message: `'${filePath}' deleted successfully.` });
+        } catch (error) {
+            socket.emit('file-manager-error', { error: `Could not delete: ${error.message}` });
+        }
+    });
 
     // --- Generic Server Creation ---
     socket.on('create-generic-server', async ({ serverName, versionName, serverType, ram }) => {
@@ -351,9 +605,6 @@ io.on('connection', (socket) => {
         }
     });
 
-    // ===================================================================
-    // --- NEW: INTELLIGENT MODPACK SERVER CREATION ---
-    // ===================================================================
     socket.on('create-modpack-server', async (data) => {
         const { serverName, projectId, source, ram } = data;
         const serverDir = path.join(__dirname, serverName);
@@ -392,7 +643,6 @@ io.on('connection', (socket) => {
                 const manifestRes = await axios.get(`${CURSEFORGE_API_URL}/v1/mods/${projectId}/files/${latestFile.id}`, { headers: { 'x-api-key': CURSEFORGE_API_KEY } });
                 mcVersion = manifestRes.data.data.gameVersions.find(v => !v.includes('-'));
                 
-                // --- Intelligent Start Logic ---
                 const filesInDir = await fsp.readdir(serverDir);
                 const userJvmArgsFile = filesInDir.find(f => f.toLowerCase() === 'user_jvm_args.txt');
                 
@@ -402,7 +652,7 @@ io.on('connection', (socket) => {
                 if (!startScriptFile) throw new Error('Could not find a runnable start script (.sh) in the server pack.');
                 
                 const startScriptPath = path.join(serverDir, startScriptFile);
-                await fsp.chmod(startScriptPath, 0o755); // Make executable
+                await fsp.chmod(startScriptPath, 0o755);
 
                 if (userJvmArgsFile) {
                     sendStatus('Found user_jvm_args.txt, setting RAM...\n');
